@@ -159,5 +159,19 @@ declare namespace NodeJS {
      * Token 盐值
      */
     TOKEN_PREFIX: string
+
+    /** Mongo 日志归档：是否启用定时任务，默认开启 */
+    LOG_ARCHIVE_ENABLED?: string
+    /** 归档时是否先导出 gzip jsonl，默认关闭（只删以减轻备份） */
+    LOG_ARCHIVE_EXPORT?: string
+    /** 导出目录，默认 ./data/log-archive */
+    LOG_ARCHIVE_DIR?: string
+    LOG_ARCHIVE_BATCH_SIZE?: string
+    LOG_ARCHIVE_INTERVAL_HOURS?: string
+    LOG_ARCHIVE_INITIAL_DELAY_MINUTES?: string
+    LOG_RETAIN_REQUEST_DAYS?: string
+    LOG_RETAIN_PV_DAYS?: string
+    LOG_RETAIN_BEHAVIOR_DAYS?: string
+    LOG_RETAIN_ERROR_DAYS?: string
   }
 }

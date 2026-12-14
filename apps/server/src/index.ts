@@ -5,6 +5,7 @@ import { ensureLogIndexes } from '@/db/logDb'
 import { serverConfig } from './config'
 
 import controllers from './controllers'
+import { startLogArchiveScheduler } from './jobs/logArchive'
 
 // interceptor
 import {
@@ -98,5 +99,12 @@ app.listen(serverConfig.port, serverConfig.hostname, async () => {
     console.log(
       '😭😭 mysql schema 对齐失败或未配置数据库，请到管理面板检查 MySQL',
     )
+  }
+  // Mongo 日志分类型保留 + 定时清理，减轻库体积与全量备份压力
+  try {
+    startLogArchiveScheduler()
+  }
+  catch (err: any) {
+    console.warn('[log-archive] scheduler failed to start', err?.message || err)
   }
 })

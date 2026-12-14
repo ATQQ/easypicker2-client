@@ -25,6 +25,7 @@
     "test": "vitest",
     "build": "tsup",
     "check:api": "node scripts/check-api-routes.mjs",
+    "archive:logs": "node scripts/archive-mongo-logs.mjs",
     "upload:oss": "pnpm build && q ep server -up",
     "update:version": "npm version prerelease --preid=beta --no-git-tag-version",
     "lint": "eslint .",
