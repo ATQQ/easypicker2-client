@@ -7,6 +7,7 @@
     "package.json",
     "docs/**/*",
     ".env",
+    "ecosystem.config.cjs",
     "scripts/kite/post-deploy-pm2.sh"
   ],
   "postDeploy": "bash scripts/kite/post-deploy-pm2.sh",

@@ -31,7 +31,6 @@ function printPm2ExtraTips() {
 
 /** 服务端监听端口取自环境变量 SERVER_PORT（源码 serverConfig.port） */
 export function printServerPortEnvTip(pm2Name?: string) {
-  const namePart = pm2Name ? `--name ${pm2Name}` : '--name <进程名>'
   log.title('监听端口 SERVER_PORT（默认多为 3000）')
   console.log('- 端口由进程环境变量 SERVER_PORT 决定，与 nginx / 反向代理的目标端口必须一致')
   console.log('- 推荐使用以下方式其一（任选）')
@@ -39,7 +38,7 @@ export function printServerPortEnvTip(pm2Name?: string) {
   console.log('  1) PM2 ecosystem 或面板「环境变量」：为该进程写入 SERVER_PORT=<端口>（推荐，与生产 NODE_ENV 等一并配置）')
   console.log('')
   console.log('  2) Linux / macOS：在 pm2 start 命令前增加环境变量前缀：')
-  log.command(`SERVER_PORT=4000 pm2 start npm ${namePart} -- run start`)
+  log.command(`SERVER_PORT=4000 PM2_NAME=${pm2Name || 'ep-server'} pm2 startOrReload ecosystem.config.cjs --update-env`)
   console.log('')
   console.log('  3) 编辑 .env：仅当启动脚本会先合并 .env 到进程环境时才生效；仅用 node/pnpm run start 时请优先用上述方式注入 SERVER_PORT')
   console.log('')
@@ -73,8 +72,8 @@ export function printServerDeployPm2Commands(options: {
       command: 'pnpm install --prod',
     },
     {
-      description: '通过 PM2 启动服务',
-      command: `pm2 start npm --name ${options.name} -- run start`,
+      description: '通过 PM2 ecosystem 启动（推荐；进程名可用 PM2_NAME 覆盖）',
+      command: `PM2_NAME=${options.name} pm2 start ecosystem.config.cjs`,
     },
     {
       description: '保存当前 PM2 进程列表，方便开机后恢复',
@@ -93,8 +92,8 @@ export function printServerDeployPm2Commands(options: {
       command: 'pnpm install --prod',
     },
     {
-      description: '重启已有 PM2 服务，让新代码生效',
-      command: `pm2 restart ${options.name}`,
+      description: '按 ecosystem startOrReload（无进程则启动，有则热更新环境变量）',
+      command: `PM2_NAME=${options.name} pm2 startOrReload ecosystem.config.cjs --update-env`,
     },
   ])
 
@@ -118,8 +117,8 @@ export function printPm2Commands(options: {
         command: 'pnpm install --prod',
       },
       {
-        description: '通过 PM2 启动服务',
-        command: `pm2 start npm --name ${options.name} -- run start`,
+        description: '通过 PM2 ecosystem 启动',
+        command: `PM2_NAME=${options.name} pm2 start ecosystem.config.cjs`,
       },
       {
         description: '保存当前 PM2 进程列表，方便开机后恢复',
@@ -128,8 +127,8 @@ export function printPm2Commands(options: {
     ],
     restart: [
       {
-        description: '重启指定服务',
-        command: `pm2 restart ${options.name}`,
+        description: '按 ecosystem 重载服务',
+        command: `PM2_NAME=${options.name} pm2 startOrReload ecosystem.config.cjs --update-env`,
       },
       {
         description: '查看服务标准输出日志',

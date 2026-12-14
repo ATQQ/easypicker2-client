@@ -13,6 +13,7 @@
     ".env",
     "dist",
     "docs",
+    "ecosystem.config.cjs",
     "package.json"
   ],
   "scripts": {
