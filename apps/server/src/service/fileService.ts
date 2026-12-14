@@ -1544,6 +1544,68 @@ export default class FileService {
     }
   }
 
+  /**
+   * 批量扣费专用：一次拉取计费周期内全部下载类 behavior，再按账号分组。
+   * 避免对 N 个用户各自做正则全表扫描。
+   */
+  async prefetchSettleDownloadLogs(startTime: Date) {
+    let logs: Log[] = []
+    try {
+      logs = await findLog({
+        'type': 'behavior',
+        '_id': { $gte: new ObjectId(timeToObjId(startTime)) },
+        'data.info.msg': {
+          $regex: /^(下载文件成功 用户:|归档下载文件成功 用户:|下载模板文件 用户:)/,
+        },
+      })
+    }
+    catch (err) {
+      console.warn(
+        '[prefetchSettleDownloadLogs] Mongo 查询失败',
+        err instanceof Error ? err.message : err,
+      )
+      return new Map<string, Log[]>()
+    }
+
+    const byAccount = new Map<string, Log[]>()
+    const re = /^(?:下载文件成功|归档下载文件成功|下载模板文件) 用户:(.+)$/
+    for (const log of logs) {
+      const msg = (log.data as any)?.info?.msg
+      if (typeof msg !== 'string')
+        continue
+      const matched = msg.match(re)
+      const account = matched?.[1]
+      if (!account)
+        continue
+      const list = byAccount.get(account)
+      if (list)
+        list.push(log)
+      else
+        byAccount.set(account, [log])
+    }
+    return byAccount
+  }
+
+  /**
+   * 批量扣费用：用库表 size + oss_del_time 构造 filesMap，避免逐用户打七牛。
+   * getOSSFileSizeUntilNow 对在线文件本就用 DB size 计月，OSS 只作“是否还在”判断。
+   */
+  buildDbFilesMapForBilling(files: Files[]) {
+    const map = new Map<string, Qiniu.ItemInfo>()
+    for (const file of files) {
+      if (file.del || file.ossDelTime)
+        continue
+      const size = +file.size || 0
+      if (!size)
+        continue
+      const item = { fsize: size } as Qiniu.ItemInfo
+      map.set(this.getOssKey(file), item)
+      if (file.categoryKey)
+        map.set(file.categoryKey, item)
+    }
+    return map
+  }
+
   getOSSFileSizeUntilNow(
     fileList: Files[],
     filesMap: Map<string, Qiniu.ItemInfo>,

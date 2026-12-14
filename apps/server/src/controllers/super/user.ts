@@ -512,8 +512,28 @@ export default class SuperUserController {
     await this.fileService.expireUserOverviewCache(user.id)
   }
 
+  /** 防止重复点击并发跑两套结算 */
+  private static settleRunning = false
+
   @Post('billing/settle')
   async settleBilling(@ReqUserInfo() operator: User) {
+    if (isLocalStorageMode()) {
+      return Response.fail(400, '本机存储模式无需批量扣费')
+    }
+    if (SuperUserController.settleRunning) {
+      return {
+        accepted: false,
+        message: '已有批量扣费任务在进行中，请稍后再试',
+        taskId: '',
+        total: 0,
+        settledCount: 0,
+        skippedCount: 0,
+        totalCost: '0.00',
+        oldMoneyStartDay: Number(LocalUserDB.getSiteConfig()?.moneyStartDay || 0),
+        newMoneyStartDay: Number(LocalUserDB.getSiteConfig()?.moneyStartDay || 0),
+      }
+    }
+
     const oldMoneyStartDay = Number(LocalUserDB.getSiteConfig()?.moneyStartDay || Date.now())
     const newMoneyStartDay = Date.now()
     const users = await this.userRepository.findMany({})
@@ -535,12 +555,15 @@ export default class SuperUserController {
       },
     )
 
+    SuperUserController.settleRunning = true
     void this.runBatchSettle({
       taskId,
       operatorAccount: operator?.account || 'system',
       users: normalUsers,
       oldMoneyStartDay,
       newMoneyStartDay,
+    }).finally(() => {
+      SuperUserController.settleRunning = false
     })
 
     return {
@@ -557,10 +580,10 @@ export default class SuperUserController {
   }
 
   /**
-   * 后台异步批量结算：逐用户串行处理 + 每个用户之间节流，避免阻塞事件循环
-   * - 无扣费 / 异常跳过，不写日志（避免日志洪水）
-   * - 仅有实际扣费的用户单独写一条 addSystemBehavior 日志
-   * - 任务收尾写一条汇总（仅计数与耗时，不含 details）
+   * 后台异步批量结算：
+   * - 预取全站文件 + 一次拉取计费期下载日志，避免 N 次 Mongo 正则 / 七牛
+   * - 串行扣费 + 短节流，避免阻塞事件循环
+   * - 无扣费跳过不写日志；有扣费 / 失败写行为日志；收尾写汇总
    */
   private async runBatchSettle(params: {
     taskId: string
@@ -571,9 +594,7 @@ export default class SuperUserController {
   }) {
     const { taskId, operatorAccount, users: normalUsers, oldMoneyStartDay, newMoneyStartDay } = params
     const startedAt = Date.now()
-
-    // 每个用户处理完之间的节流间隔（ms），让出事件循环 + 给 DB / 七牛喘息时间
-    const PER_USER_DELAY_MS = 500
+    const PER_USER_DELAY_MS = 50
     const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
     let settledCount = 0
@@ -581,21 +602,53 @@ export default class SuperUserController {
     let errorCount = 0
     let totalCost = 0
 
+    const userIds = normalUsers.map(u => u.id)
+    const allFiles = userIds.length
+      ? await this.fileRepository.findMany({
+          userId: In(userIds),
+        })
+      : []
+    const filesByUserId = new Map<number, typeof allFiles>()
+    for (const file of allFiles) {
+      const list = filesByUserId.get(file.userId)
+      if (list)
+        list.push(file)
+      else
+        filesByUserId.set(file.userId, [file])
+    }
+
+    let downloadLogsByAccount = new Map<string, import('@/db/model/log').Log[]>()
+    try {
+      downloadLogsByAccount = await this.fileService.prefetchSettleDownloadLogs(
+        new Date(oldMoneyStartDay),
+      )
+    }
+    catch (err) {
+      console.warn(
+        '[billing/settle] 预取下载日志失败，将按空下载费用结算',
+        err instanceof Error ? err.message : err,
+      )
+      downloadLogsByAccount = new Map()
+    }
+
     for (const user of normalUsers) {
       try {
-        // 1. 仅取当前这个用户的文件，让 getUserOverview 自己按需拉 OSS（命中其内部缓存）
+        const files = filesByUserId.get(user.id) || []
+        const downloadLog = downloadLogsByAccount.get(user.account) || []
+        const filesMap = this.fileService.buildDbFilesMapForBilling(files)
         const overview = await this.fileService.getUserOverview(user, {
           moneyStartDay: oldMoneyStartDay,
+          files,
+          filesMap,
+          downloadLog,
         })
         const cost = Number(overview?.cost || 0)
 
-        // 2. 无扣费直接跳过（不写日志）
         if (!Number.isFinite(cost) || cost <= 0) {
           skippedCount += 1
           continue
         }
 
-        // 3. 实际扣费
         const oldWallet = user.wallet || '0.00'
         const nextWallet = Number(user.wallet || 0) - cost
         user.wallet = nextWallet.toFixed(2)
@@ -605,7 +658,6 @@ export default class SuperUserController {
         totalCost += cost
         settledCount += 1
 
-        // 4. 仅在有扣费时单独记录一条行为日志
         addSystemBehavior({
           module: 'super',
           msg: `批量扣费 用户:${user.account}(${user.id}) 扣费:${cost.toFixed(2)}￥ 原余额:${oldWallet} 新余额:${user.wallet}`,
@@ -635,7 +687,6 @@ export default class SuperUserController {
         })
       }
 
-      // 5. 每个用户处理完之间休眠一会儿（无论是否扣费）
       await sleep(PER_USER_DELAY_MS)
     }
 
@@ -644,7 +695,6 @@ export default class SuperUserController {
     }
     catch {}
 
-    // 6. 任务收尾：写一条精简汇总（不含 details，避免日志体积过大）
     addSystemBehavior({
       module: 'super',
       msg: `批量扣费完成 操作人:${operatorAccount} 总人数:${normalUsers.length} 结算:${settledCount} 跳过:${skippedCount} 失败:${errorCount} 总金额:${totalCost.toFixed(2)}￥ 耗时:${Date.now() - startedAt}ms`,
