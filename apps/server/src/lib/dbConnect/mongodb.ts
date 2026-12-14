@@ -20,25 +20,47 @@ let url = auth
   : `mongodb://${host}:${port}/${database}?wtimeoutMS=2000`
 let currentDatabase = database
 
+/** 业务查询共用连接池，避免每次 find 都建连打满 Mongo */
 const baseConnectOptions: MongoClientOptions = {
   useUnifiedTopology: true,
   useNewUrlParser: true,
-  connectTimeoutMS: 5000,
-  serverSelectionTimeoutMS: 5000,
-  socketTimeoutMS: 5000,
+  connectTimeoutMS: 10000,
+  serverSelectionTimeoutMS: 10000,
+  // 日志正则/归档等可能超过 5s；过短会刷 connection timed out
+  socketTimeoutMS: 60000,
+  // driver 3.x
+  poolSize: 8,
 }
 
 const statusConnectOptions: MongoClientOptions = {
-  ...baseConnectOptions,
+  useUnifiedTopology: true,
+  useNewUrlParser: true,
   connectTimeoutMS: 2000,
   serverSelectionTimeoutMS: 2000,
   socketTimeoutMS: 2000,
+  poolSize: 1,
 }
 
 interface Res {
   db: MongoClient
   Db: Db
 }
+
+let sharedClient: MongoClient | null = null
+let sharedClientConnecting: Promise<MongoClient> | null = null
+
+function closeSharedClient() {
+  const client = sharedClient
+  sharedClient = null
+  sharedClientConnecting = null
+  if (client) {
+    try {
+      client.close()
+    }
+    catch {}
+  }
+}
+
 export function refreshMongoDb() {
   const cfg = LocalUserDB.getUserConfigByType('mongo')
   const { host, port, user, password, database, auth } = cfg || {}
@@ -47,25 +69,58 @@ export function refreshMongoDb() {
     console.warn('[mongodb] skip refreshMongoDb: incomplete mongo config in LocalUserDB')
     return
   }
-  currentDatabase = database
-  url = auth
+  const nextUrl = auth
     ? `mongodb://${user}:${password}@${host}:${port}/${database}`
     : `mongodb://${host}:${port}/${database}?wtimeoutMS=2000`
+  currentDatabase = database
+  if (nextUrl !== url) {
+    url = nextUrl
+    closeSharedClient()
+  }
+  else {
+    url = nextUrl
+  }
+}
+
+function getSharedClient(): Promise<MongoClient> {
+  if (sharedClient)
+    return Promise.resolve(sharedClient)
+  if (sharedClientConnecting)
+    return sharedClientConnecting
+
+  sharedClientConnecting = MongoClient.connect(url, baseConnectOptions)
+    .then((client) => {
+      sharedClient = client
+      sharedClientConnecting = null
+      return client
+    })
+    .catch((err) => {
+      sharedClientConnecting = null
+      throw err
+    })
+
+  return sharedClientConnecting
 }
 
 export function getDBConnection(options: MongoClientOptions = baseConnectOptions): Promise<Res> {
-  return new Promise((res, rej) => {
-    MongoClient.connect(url, options)
-      .then((db) => {
-        res({
-          db,
-          Db: db.db(currentDatabase),
+  // 健康检查用短超时独立连接，不占用业务池
+  if (options !== baseConnectOptions) {
+    return new Promise((res, rej) => {
+      MongoClient.connect(url, options)
+        .then((db) => {
+          res({
+            db,
+            Db: db.db(currentDatabase),
+          })
         })
-      })
-      .catch((err) => {
-        rej(err)
-      })
-  })
+        .catch(rej)
+    })
+  }
+
+  return getSharedClient().then(db => ({
+    db,
+    Db: db.db(currentDatabase),
+  }))
 }
 
 export function getMongoDBStatus() {
@@ -97,44 +152,45 @@ type Callback<T> = (
   reject: (reason?: any) => void,
 ) => void
 
+const warnThrottle = new Map<string, number>()
+
 function warnMongoError(action: string, error: any) {
-  console.warn(`[mongodb] ${action} failed:`, error?.message || error)
+  const msg = error?.message || String(error || '')
+  const key = `${action}:${msg.slice(0, 80)}`
+  const now = Date.now()
+  const last = warnThrottle.get(key) || 0
+  if (now - last < 30_000)
+    return
+  warnThrottle.set(key, now)
+  console.warn(`[mongodb] ${action} failed:`, msg)
 }
 
 export function query<T>(callback: Callback<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    let client: MongoClient
     let finished = false
-    const closeClient = () => {
-      client?.close()
-    }
-    const resolveAndClose = (value: T | PromiseLike<T>) => {
-      if (finished) {
+    const resolveOnce = (value: T | PromiseLike<T>) => {
+      if (finished)
         return
-      }
       finished = true
       resolve(value)
-      closeClient()
     }
-    const rejectAndClose = (reason?: any) => {
-      if (finished) {
+    const rejectOnce = (reason?: any) => {
+      if (finished)
         return
-      }
       finished = true
       reject(reason)
-      closeClient()
     }
     getDBConnection()
-      .then(({ db, Db }) => {
-        client = db
+      .then(({ Db }) => {
         try {
-          callback(Db, resolveAndClose, rejectAndClose)
+          // 共用连接池：查询结束后不 close client
+          callback(Db, resolveOnce, rejectOnce)
         }
         catch (error) {
-          rejectAndClose(error)
+          rejectOnce(error)
         }
       })
-      .catch(rejectAndClose)
+      .catch(rejectOnce)
   })
 }
 

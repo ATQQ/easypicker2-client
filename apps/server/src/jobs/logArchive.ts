@@ -316,7 +316,8 @@ export function startLogArchiveScheduler() {
     return
 
   const intervalMs = readIntEnv('LOG_ARCHIVE_INTERVAL_HOURS', 24) * 3600 * 1000
-  const initialDelayMs = readIntEnv('LOG_ARCHIVE_INITIAL_DELAY_MINUTES', 15) * 60 * 1000
+  // 默认推迟 60 分钟，避开发版后流量高峰与冷启动打满 Mongo
+  const initialDelayMs = readIntEnv('LOG_ARCHIVE_INITIAL_DELAY_MINUTES', 60) * 60 * 1000
   const dir = getArchiveDir()
 
   const tick = () => {
