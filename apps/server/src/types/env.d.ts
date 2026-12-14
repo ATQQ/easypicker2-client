@@ -162,9 +162,9 @@ declare namespace NodeJS {
 
     /** Mongo 日志归档：是否启用定时任务，默认开启 */
     LOG_ARCHIVE_ENABLED?: string
-    /** 归档时是否先导出 gzip jsonl，默认关闭（只删以减轻备份） */
+    /** 是否先导出再删，默认开启；设为 0 才跳过导出（不推荐） */
     LOG_ARCHIVE_EXPORT?: string
-    /** 导出目录，默认 ./data/log-archive */
+    /** 导出目录，默认 ./data/log-archive（生产多为服务 cwd 下） */
     LOG_ARCHIVE_DIR?: string
     LOG_ARCHIVE_BATCH_SIZE?: string
     LOG_ARCHIVE_INTERVAL_HOURS?: string

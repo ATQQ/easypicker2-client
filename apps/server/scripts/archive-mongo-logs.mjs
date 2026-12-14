@@ -1,10 +1,13 @@
 /**
  * 手动触发 Mongo log 归档/清理（需在 apps/server 目录、已 build 或可用 dist）
  *
+ * 默认：先导出到 data/log-archive/*.jsonl.gz，再从 Mongo 删除。
+ *
  * 用法：
  *   node scripts/archive-mongo-logs.mjs
  *   node scripts/archive-mongo-logs.mjs --dry-run
- *   LOG_ARCHIVE_EXPORT=1 node scripts/archive-mongo-logs.mjs
+ *   LOG_ARCHIVE_DIR=/www/backup/ep-log-archive node scripts/archive-mongo-logs.mjs
+ *   LOG_ARCHIVE_EXPORT=0 node scripts/archive-mongo-logs.mjs   # 不推荐：直接删
  *   LOG_RETAIN_REQUEST_DAYS=60 node scripts/archive-mongo-logs.mjs
  */
 import { createRequire } from 'node:module'

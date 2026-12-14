@@ -1,5 +1,5 @@
 import type { LogType } from '@/db/model/log'
-import { createWriteStream, existsSync, mkdirSync } from 'node:fs'
+import { createWriteStream, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { createGzip } from 'node:zlib'
@@ -76,12 +76,24 @@ function getCutoff(type: LogType, retain: LogRetainDays) {
   return daysAgo(retain.request)
 }
 
+/** 默认先导出再删；仅 LOG_ARCHIVE_EXPORT=0 时跳过导出（不推荐） */
 function shouldExport() {
-  return String(process.env.LOG_ARCHIVE_EXPORT || '') === '1'
+  return String(process.env.LOG_ARCHIVE_EXPORT ?? '1') !== '0'
 }
 
-function getArchiveDir() {
-  return process.env.LOG_ARCHIVE_DIR || join(process.cwd(), 'data', 'log-archive')
+/**
+ * 归档目录（可用 LOG_ARCHIVE_DIR 覆盖）：
+ * 1. 若存在宝塔备份盘 `/www/backup/database/mongodb`，用
+ *    `/www/backup/database/mongodb/ep-log-archive`（避免发版覆盖站点目录）
+ * 2. 否则用 `<cwd>/data/log-archive`
+ */
+export function getArchiveDir() {
+  if (process.env.LOG_ARCHIVE_DIR)
+    return process.env.LOG_ARCHIVE_DIR
+  const baotaMongoBackup = '/www/backup/database/mongodb'
+  if (existsSync(baotaMongoBackup))
+    return join(baotaMongoBackup, 'ep-log-archive')
+  return join(process.cwd(), 'data', 'log-archive')
 }
 
 function getBatchSize() {
@@ -92,10 +104,33 @@ function sleep(ms: number) {
   return new Promise<void>(resolve => setTimeout(resolve, ms))
 }
 
+function ensureArchiveReadme(dir: string) {
+  const readme = join(dir, 'README.txt')
+  if (existsSync(readme))
+    return
+  writeFileSync(
+    readme,
+    [
+      'EasyPicker Mongo log 归档目录',
+      '',
+      '文件格式：{type}-before-{cutoffDate}-{timestamp}.jsonl.gz',
+      '每行一条 JSON：{_id,type,id,data}',
+      '',
+      '恢复示例（先解压再按需导入）：',
+      '  gunzip -c request-before-2026-09-15-xxx.jsonl.gz | head',
+      '  # 需要整库回到归档前可用宝塔 Mongo 备份；',
+      '  # 单条/批量回灌可用自定义脚本读 jsonl 后 insertMany 到 ep-prod.log',
+      '',
+      '注意：此目录不会随 Mongo 全量备份自动带走，请自行纳入磁盘备份策略。',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+}
+
 /**
- * 按类型分批归档/删除过期 log。
- * - 默认只删除（减轻 Mongo 全量备份体积）
- * - LOG_ARCHIVE_EXPORT=1 时先写入 gzip jsonl 再删
+ * 按类型分批归档过期 log：默认先写入 gzip jsonl，成功后再从 Mongo 删除。
+ * 导出失败则该批不删，避免用户无感知丢数据。
  */
 export async function archiveOldLogs(options?: {
   types?: LogType[]
@@ -119,6 +154,12 @@ export async function archiveOldLogs(options?: {
   const exportEnabled = shouldExport()
   const batchSize = getBatchSize()
   const results: LogArchiveResult[] = []
+  const archiveDir = getArchiveDir()
+
+  if (exportEnabled && !dryRun) {
+    mkdirSync(archiveDir, { recursive: true })
+    ensureArchiveReadme(archiveDir)
+  }
 
   try {
     for (const type of types) {
@@ -127,23 +168,26 @@ export async function archiveOldLogs(options?: {
       let deleted = 0
       let exported = 0
       let exportFile: string | undefined
+      let aborted = false
 
       let gzip: ReturnType<typeof createGzip> | null = null
-      let fileStream: ReturnType<typeof createWriteStream> | null = null
       let exportDone: Promise<void> | null = null
 
       if (exportEnabled && !dryRun) {
-        const dir = getArchiveDir()
-        mkdirSync(dir, { recursive: true })
         const stamp = cutoff.toISOString().slice(0, 10)
-        exportFile = join(dir, `${type}-before-${stamp}-${Date.now()}.jsonl.gz`)
-        fileStream = createWriteStream(exportFile)
+        exportFile = join(archiveDir, `${type}-before-${stamp}-${Date.now()}.jsonl.gz`)
+        const fileStream = createWriteStream(exportFile)
         gzip = createGzip()
         exportDone = pipeline(gzip, fileStream)
       }
+      else if (!exportEnabled && !dryRun) {
+        console.warn(
+          `[log-archive] ${type}: LOG_ARCHIVE_EXPORT=0，将直接删除且不落盘（不推荐）`,
+        )
+      }
 
       try {
-        while (true) {
+        while (!aborted) {
           const batch = await mongoDbQuery<Array<{ _id: ObjectId, type?: string, id?: string, data?: any }>>((db, resolve, reject) => {
             db.collection('log')
               .find({ type, _id: { $lt: cutoffOid } })
@@ -161,27 +205,38 @@ export async function archiveOldLogs(options?: {
           if (!batch.length)
             break
 
-          if (gzip) {
-            for (const doc of batch) {
-              const line = `${JSON.stringify({
-                _id: String(doc._id),
-                type: doc.type,
-                id: doc.id,
-                data: doc.data,
-              })}\n`
-              if (!gzip.write(line)) {
-                await new Promise<void>(r => gzip!.once('drain', () => r()))
-              }
-            }
-            exported += batch.length
-          }
-
           if (dryRun) {
             deleted += batch.length
-            // dry-run 最多扫 5 批，避免全表拖太久
+            exported += batch.length
             if (deleted >= batchSize * 5)
               break
             continue
+          }
+
+          // 有导出时：先写盘，写失败则本批及后续都不删
+          if (gzip) {
+            try {
+              for (const doc of batch) {
+                const line = `${JSON.stringify({
+                  _id: String(doc._id),
+                  type: doc.type,
+                  id: doc.id,
+                  data: doc.data,
+                })}\n`
+                if (!gzip.write(line)) {
+                  await new Promise<void>(r => gzip!.once('drain', () => r()))
+                }
+              }
+              exported += batch.length
+            }
+            catch (err: any) {
+              console.warn(
+                `[log-archive] ${type} 导出失败，停止删除以免丢数据:`,
+                err?.message || err,
+              )
+              aborted = true
+              break
+            }
           }
 
           const ids = batch.map(v => v._id)
@@ -199,22 +254,36 @@ export async function archiveOldLogs(options?: {
           if (removed === 0)
             break
 
-          // 让出事件循环，降低对线上查询的冲击
           await sleep(50)
         }
       }
       finally {
         if (gzip) {
           gzip.end()
-          await exportDone?.catch((err) => {
-            console.warn('[log-archive] export pipeline failed:', err?.message || err)
-          })
+          try {
+            await exportDone
+          }
+          catch (err: any) {
+            console.warn(
+              `[log-archive] ${type} 归档文件收尾失败（已导出的批次若已删除，文件中仍应有对应行）:`,
+              err?.message || err,
+            )
+          }
         }
       }
 
-      // dry-run 未真正导出时不保留空文件路径
       if (dryRun)
         exportFile = undefined
+
+      // 空归档文件无意义
+      if (exportFile && exported === 0) {
+        try {
+          const { unlinkSync } = await import('node:fs')
+          unlinkSync(exportFile)
+        }
+        catch {}
+        exportFile = undefined
+      }
 
       results.push({
         type,
@@ -224,9 +293,10 @@ export async function archiveOldLogs(options?: {
         exportFile,
       })
       console.log(
-        `[log-archive] ${type} cutoff=${cutoff.toISOString()} deleted=${deleted}${
-          exportFile ? ` export=${exportFile}` : ''
-        }${dryRun ? ' (dry-run)' : ''}`,
+        `[log-archive] ${type} cutoff=${cutoff.toISOString()} exported=${exported} deleted=${deleted}${
+          exportFile ? ` file=${exportFile}` : ''
+        }${dryRun ? ' (dry-run)' : ''
+        }${aborted ? ' (aborted-after-export-error)' : ''}`,
       )
     }
   }
@@ -247,6 +317,7 @@ export function startLogArchiveScheduler() {
 
   const intervalMs = readIntEnv('LOG_ARCHIVE_INTERVAL_HOURS', 24) * 3600 * 1000
   const initialDelayMs = readIntEnv('LOG_ARCHIVE_INITIAL_DELAY_MINUTES', 15) * 60 * 1000
+  const dir = getArchiveDir()
 
   const tick = () => {
     void archiveOldLogs().catch((err) => {
@@ -255,19 +326,19 @@ export function startLogArchiveScheduler() {
   }
 
   console.log(
-    `[log-archive] scheduler on: first run in ${initialDelayMs / 60000}min, every ${intervalMs / 3600000}h`,
+    `[log-archive] scheduler on: export=${shouldExport() ? 'yes' : 'no'} dir=${dir}; `
+    + `first run in ${initialDelayMs / 60000}min, every ${intervalMs / 3600000}h`,
   )
   setTimeout(tick, initialDelayMs)
   timer = setInterval(tick, intervalMs)
-  // 不阻止进程退出
   timer.unref?.()
 }
 
-/** 仅用于测试或脚本：检查归档目录是否可写 */
 export function ensureArchiveDir() {
   const dir = getArchiveDir()
   if (!existsSync(dir))
     mkdirSync(dir, { recursive: true })
+  ensureArchiveReadme(dir)
   return dir
 }
 
