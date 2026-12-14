@@ -41,7 +41,12 @@ interface Res {
 }
 export function refreshMongoDb() {
   const cfg = LocalUserDB.getUserConfigByType('mongo')
-  const { host, port, user, password, database, auth } = cfg
+  const { host, port, user, password, database, auth } = cfg || {}
+  // 配置不完整时保留现有连接串，避免被空 env 刷成 localhost
+  if (!host || !database || !port || Number.isNaN(+port)) {
+    console.warn('[mongodb] skip refreshMongoDb: incomplete mongo config in LocalUserDB')
+    return
+  }
   currentDatabase = database
   url = auth
     ? `mongodb://${user}:${password}@${host}:${port}/${database}`
@@ -140,12 +145,15 @@ export function updateCollection<T>(
   data: UpdateQuery<T>,
   many = false,
 ) {
-  return mongoDbQuery<UpdateWriteOpResult>((db, resolve) => {
+  return mongoDbQuery<UpdateWriteOpResult>((db, resolve, reject) => {
     if (many) {
-      db.collection<T>(collection).updateMany(query, data).then(resolve)
+      db.collection<T>(collection).updateMany(query, data).then(resolve).catch(reject)
       return
     }
-    db.collection<T>(collection).updateOne(query, data).then(resolve)
+    db.collection<T>(collection).updateOne(query, data).then(resolve).catch(reject)
+  }).catch((err) => {
+    warnMongoError(`update ${collection}`, err)
+    return null as any
   })
 }
 
@@ -154,16 +162,18 @@ export function insertCollection<T>(
   data: T[] | T,
   many = false,
 ) {
-  return mongoDbQuery<InsertOneWriteOpResult<WithId<T>>>((db, resolve) => {
+  return mongoDbQuery<InsertOneWriteOpResult<WithId<T>>>((db, resolve, reject) => {
     if (many && Array.isArray(data)) {
       db.collection<T>(collection)
         .insertMany(data as any)
         .then(resolve as any)
+        .catch(reject)
       return
     }
     db.collection<T>(collection)
       .insertOne(data as any)
       .then(resolve)
+      .catch(reject)
   }).catch((err) => {
     warnMongoError(`insert ${collection}`, err)
     return null
@@ -173,8 +183,11 @@ export function findCollection<T>(
   collection: string,
   query: FilterQuery<T>,
 ): Promise<T[]> {
-  return mongoDbQuery<T[]>((db, resolve) => {
-    db.collection<T>(collection).find(query).toArray().then(resolve)
+  return mongoDbQuery<T[]>((db, resolve, reject) => {
+    db.collection<T>(collection).find(query).toArray().then(resolve).catch(reject)
+  }).catch((err) => {
+    warnMongoError(`find ${collection}`, err)
+    return [] as T[]
   })
 }
 
@@ -182,7 +195,10 @@ export function findCollectionCount<T>(
   collection: string,
   query: FilterQuery<T>,
 ): Promise<number> {
-  return mongoDbQuery<number>((db, resolve) => {
-    db.collection<T>(collection).countDocuments(query).then(resolve)
+  return mongoDbQuery<number>((db, resolve, reject) => {
+    db.collection<T>(collection).countDocuments(query).then(resolve).catch(reject)
+  }).catch((err) => {
+    warnMongoError(`count ${collection}`, err)
+    return 0
   })
 }

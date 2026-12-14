@@ -68,6 +68,21 @@ export default class FileService {
 
   private refreshingUserOverviewKeys = new Set<string>()
 
+  /** 后台补全 overview 的并发上限，避免列表页对全站用户同时打 Mongo */
+  private overviewRefreshRunning = 0
+
+  private overviewRefreshWaiters: Array<() => void> = []
+
+  private static readonly OVERVIEW_REFRESH_CONCURRENCY = 2
+
+  /** 排队上限：超出直接丢弃本次后台刷新，避免积压拖垮事件循环 */
+  private static readonly OVERVIEW_REFRESH_QUEUE_MAX = 32
+
+  /** Mongo 连续失败后短暂熔断，避免 ECONNREFUSED 刷爆日志并拖垮进程 */
+  private overviewRefreshCircuitOpenUntil = 0
+
+  private static readonly OVERVIEW_REFRESH_CIRCUIT_MS = 60_000
+
   private userOverviewCacheVersion = 0
 
   private userOverviewExpireCounter = new Map<number, number>()
@@ -428,12 +443,33 @@ export default class FileService {
     }
   }
 
+  private isMongoUnavailableError(error: unknown) {
+    const name = error instanceof Error ? error.name : ''
+    const msg = error instanceof Error ? error.message : String(error || '')
+    return name === 'MongoServerSelectionError'
+      || name === 'MongoNetworkError'
+      || /ECONNREFUSED|MongoServerSelectionError|MongoNetworkError/i.test(msg)
+  }
+
   private async refreshUserOverviewCache(user: User, options?: Parameters<FileService['getUserOverview']>[1]) {
     const key = this.getUserOverviewCacheKey(user.id)
     if (this.refreshingUserOverviewKeys.has(key)) {
       return
     }
+    if (Date.now() < this.overviewRefreshCircuitOpenUntil) {
+      return
+    }
+    const pending = this.overviewRefreshRunning + this.overviewRefreshWaiters.length
+    if (pending >= FileService.OVERVIEW_REFRESH_QUEUE_MAX) {
+      return
+    }
     this.refreshingUserOverviewKeys.add(key)
+    await this.acquireOverviewRefreshSlot()
+    if (Date.now() < this.overviewRefreshCircuitOpenUntil) {
+      this.refreshingUserOverviewKeys.delete(key)
+      this.releaseOverviewRefreshSlot()
+      return
+    }
     // 记录刷新启动时刻的 expire 计数与 version，避免与并发 expire 形成竞态导致旧值覆盖新失效
     const startedExpireCounter = this.userOverviewExpireCounter.get(user.id) || 0
     const startedVersion = this.userOverviewCacheVersion
@@ -448,11 +484,54 @@ export default class FileService {
       await this.setUserOverviewCache(user.id, data)
     }
     catch (error) {
-      console.warn('刷新用户资源概览缓存失败', error)
+      if (this.isMongoUnavailableError(error)) {
+        this.openOverviewRefreshCircuit(
+          error instanceof Error ? error.message : error,
+        )
+      }
+      else {
+        console.warn(
+          '刷新用户资源概览缓存失败',
+          error instanceof Error ? error.message : error,
+        )
+      }
     }
     finally {
       this.refreshingUserOverviewKeys.delete(key)
+      this.releaseOverviewRefreshSlot()
     }
+  }
+
+  private openOverviewRefreshCircuit(detail?: unknown) {
+    this.overviewRefreshCircuitOpenUntil = Date.now() + FileService.OVERVIEW_REFRESH_CIRCUIT_MS
+    console.warn(
+      `刷新用户资源概览缓存失败（Mongo 不可用，${FileService.OVERVIEW_REFRESH_CIRCUIT_MS / 1000}s 内不再重试）`,
+      detail,
+    )
+    // 唤醒排队任务，让它们命中熔断后立刻退出，避免长时间挂起
+    const pending = this.overviewRefreshWaiters.splice(0)
+    for (const wake of pending)
+      wake()
+  }
+
+  private acquireOverviewRefreshSlot() {
+    if (this.overviewRefreshRunning < FileService.OVERVIEW_REFRESH_CONCURRENCY) {
+      this.overviewRefreshRunning += 1
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => {
+      this.overviewRefreshWaiters.push(() => {
+        this.overviewRefreshRunning += 1
+        resolve()
+      })
+    })
+  }
+
+  private releaseOverviewRefreshSlot() {
+    this.overviewRefreshRunning = Math.max(0, this.overviewRefreshRunning - 1)
+    const next = this.overviewRefreshWaiters.shift()
+    if (next)
+      next()
   }
 
   async getCachedUserOverview(user: User, options?: Parameters<FileService['getUserOverview']>[1]) {
@@ -1443,16 +1522,26 @@ export default class FileService {
     endTime?: Date
   }) {
     const { startTime, endTime } = ops || {}
-    return findLog({
-      ...(startTime || endTime) && {
-        _id: {
-          ...startTime && { $gte: new ObjectId(timeToObjId(startTime)) },
-          ...endTime && { $lte: new ObjectId(timeToObjId(endTime)) },
+    try {
+      return await findLog({
+        ...(startTime || endTime) && {
+          _id: {
+            ...startTime && { $gte: new ObjectId(timeToObjId(startTime)) },
+            ...endTime && { $lte: new ObjectId(timeToObjId(endTime)) },
+          },
         },
-      },
-      'type': 'behavior',
-      'data.info.msg': { $regex: new RegExp(`^(下载文件成功 用户:${account}|归档下载文件成功 用户:${account}|下载模板文件 用户:${account})`) },
-    })
+        'type': 'behavior',
+        'data.info.msg': { $regex: new RegExp(`^(下载文件成功 用户:${account}|归档下载文件成功 用户:${account}|下载模板文件 用户:${account})`) },
+      })
+    }
+    catch (err) {
+      // Mongo 不可用时降级为空日志，避免拖垮 overview / 打崩进程（不改任何库数据）
+      console.warn(
+        '[downloadLog] Mongo 查询失败，费用下载部分按 0 处理',
+        err instanceof Error ? err.message : err,
+      )
+      return []
+    }
   }
 
   getOSSFileSizeUntilNow(

@@ -99,25 +99,36 @@ export async function initUserConfig() {
   const storeDbInfo = (type: UserConfigType, config: Record<string, any>) => {
     const configList = LocalUserDB.findUserConfig({ type }) || []
     Object.keys(config).forEach((key) => {
+      const value = config[key]
+      // 空 env（PM2 --update-env 冲掉变量）时绝不能写入/覆盖 LocalUserDB，避免把线上库地址弄成 undefined/NaN/localhost
+      if (
+        value === undefined
+        || value === null
+        || value === ''
+        || (typeof value === 'number' && Number.isNaN(value))
+      ) {
+        return
+      }
+
       if (!configList.some(item => item.key === key)) {
         // 添加默认兜底配置
-        console.log(`[LocalUserDB] 添加默认配置 ${type}.${key}=${config[key]}`)
+        console.log(`[LocalUserDB] 添加默认配置 ${type}.${key}=${value}`)
         LocalUserDB.addUserConfigData({
           type,
           key,
-          value: config[key],
+          value,
           isSecret: ['password', 'secretKey'].includes(key),
         })
       }
 
-      if (config[key] instanceof Object) {
+      if (value instanceof Object) {
         const oldConfig: any = configList.find(
           item => item.key === key,
         )?.value
         // 判断是否有新key不存在
-        if (Object.keys(config[key]).some(k => oldConfig?.[k] === undefined)) {
+        if (Object.keys(value).some(k => oldConfig?.[k] === undefined)) {
           const newValue = {
-            ...config[key],
+            ...value,
             ...oldConfig,
           }
           console.log(

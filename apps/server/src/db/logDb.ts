@@ -72,6 +72,9 @@ export function ensureLogIndexes() {
         console.warn('[mongodb] ensureLogIndexes failed:', err?.message || err)
         resolve()
       })
+  }).catch((err) => {
+    // 连不上时也不抛，避免启动/热更被 Mongo 拖死
+    console.warn('[mongodb] ensureLogIndexes skipped:', err?.message || err)
   })
 }
 
@@ -854,8 +857,11 @@ export function findLogWithPageOffset(
   })
 }
 export function findLog(query: FilterQuery<Log>) {
-  return mongoDbQuery<Log[]>((db, resolve) => {
-    db.collection<Log>('log').find(query).toArray().then(resolve)
+  return mongoDbQuery<Log[]>((db, resolve, reject) => {
+    db.collection<Log>('log').find(query).toArray().then(resolve).catch(reject)
+  }).catch((err) => {
+    console.warn('[mongodb] find log failed:', err?.message || err)
+    return [] as Log[]
   })
 }
 

@@ -1,18 +1,18 @@
-import { FilterQuery, UpdateQuery } from 'mongodb'
+import type { FilterQuery, UpdateQuery } from 'mongodb'
+import type { Action, DownloadAction } from './model/action'
 import {
   findCollection,
   findCollectionCount,
   insertCollection,
   mongoDbQuery,
-  updateCollection
+  updateCollection,
 } from '@/lib/dbConnect/mongodb'
-import { Action, DownloadAction } from './model/action'
 import { getUniqueKey } from '@/utils/stringUtil'
 
 export function addAction(action: Partial<Action>) {
   Object.assign<any, Partial<Action>>(action, {
     id: getUniqueKey(),
-    date: new Date()
+    date: new Date(),
   })
   return insertCollection<any>('action', action)
 }
@@ -27,9 +27,9 @@ export function findActionCount(query: FilterQuery<Action>) {
 export function findActionWithPageOffset(
   startIdx: number,
   pageSize: number,
-  query: FilterQuery<Action>
+  query: FilterQuery<Action>,
 ) {
-  return mongoDbQuery<Action[]>((db, resolve) => {
+  return mongoDbQuery<Action[]>((db, resolve, reject) => {
     db.collection<Action>('action')
       .find(query)
       .sort({ _id: -1 })
@@ -37,6 +37,10 @@ export function findActionWithPageOffset(
       .limit(pageSize)
       .toArray()
       .then(resolve)
+      .catch(reject)
+  }).catch((err) => {
+    console.warn('[mongodb] find action page failed:', err?.message || err)
+    return [] as Action[]
   })
 }
 
@@ -46,7 +50,7 @@ export function findAction<T = any>(action: FilterQuery<Action<T>>) {
 
 export function updateAction<T = any>(
   query: FilterQuery<Action<T>>,
-  action: UpdateQuery<Action<T>>
+  action: UpdateQuery<Action<T>>,
 ) {
   return updateCollection<Action<T>>('action', query, action)
 }
