@@ -130,40 +130,26 @@ export default class SuperUserController {
    */
   @Get('list')
   async getUserList() {
-    // 用户数据
     const users = await this.userRepository.findMany({})
-    // 获取文件数据
     const files = await this.fileRepository.findMany({})
-    const { moneyStartDay } = LocalUserDB.getSiteConfig()
-
-    let filesMap = new Map<string, Qiniu.ItemInfo>()
-    if (!isLocalStorageMode()) {
-      try {
-        const lookup = await this.qiniuService.getFilesMap(files)
-        filesMap = lookup.filesMap
-        // 对齐不要拖垮列表：后台执行，失败只打日志
-        void this.fileService.markAbsentOssFiles(files, filesMap, lookup.absentKeys)
-          .catch((err) => {
-            console.warn('[super/user/list] OSS 对齐失败', err instanceof Error ? err.message : err)
-          })
+    const filesByUser = new Map<number, typeof files>()
+    for (const file of files) {
+      const list = filesByUser.get(file.userId)
+      if (list) {
+        list.push(file)
       }
-      catch (err) {
-        console.warn('[super/user/list] 拉取 OSS 状态失败，用量按空 map 继续', err instanceof Error ? err.message : err)
+      else {
+        filesByUser.set(file.userId, [file])
       }
     }
 
-    const downloadLog = await this.fileService.downloadLog('', {
-      startTime: new Date(moneyStartDay),
-    })
-    // 遍历用户，获取文件数和占用空间数据
-    for (const user of users) {
-      const fileInfo = files.filter(file => file.userId === user.id)
+    // 并行读缓存；未命中用库表轻量估算并后台补全完整计费（不再同步 batchStat / 全量下载日志）
+    await Promise.all(users.map(async (user) => {
       try {
-        const overviewData = await this.fileService.getCachedUserOverview(user, {
-          files: fileInfo,
-          filesMap,
-          downloadLog: downloadLog.filter(v => v.data?.info?.data?.account === user.account),
-        })
+        const overviewData = await this.fileService.getUserOverviewPreferCache(
+          user,
+          filesByUser.get(user.id) || [],
+        )
         Object.assign(user, overviewData)
       }
       catch (err) {
@@ -172,8 +158,9 @@ export default class SuperUserController {
           err instanceof Error ? err.message : err,
         )
       }
-    }
-    const sumCost = users.reduce((acc, cur: any) => acc + cur.cost, 0)
+    }))
+
+    const sumCost = users.reduce((acc, cur: any) => acc + (+cur.cost || 0), 0)
     return {
       list: users.map(u => ({
         ...u,

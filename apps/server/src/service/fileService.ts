@@ -479,6 +479,98 @@ export default class FileService {
     return data
   }
 
+  /**
+   * 管理端用户列表专用：只读缓存；未命中用库表轻量估算并异步补全完整计费。
+   * 避免列表接口同步 batchStat 七牛 / 扫 Mongo 下载日志。
+   */
+  async getUserOverviewPreferCache(user: User, files?: Files[]) {
+    await this.getUserOverviewCacheVersion()
+    const cached = this.parseUserOverviewCache(
+      await getRedisVal(this.getUserOverviewCacheKey(user.id)),
+    )
+    if (cached) {
+      if (cached.needRefresh) {
+        void this.refreshUserOverviewCache(user, files ? { files } : undefined)
+      }
+      return cached.data
+    }
+    void this.refreshUserOverviewCache(user, files ? { files } : undefined)
+    return this.buildLightUserOverviewFromFiles(user, files || [])
+  }
+
+  /** 仅用 files 表估算用量，不计下载/存储月费用（费用等缓存补齐） */
+  buildLightUserOverviewFromFiles(user: User, files: Files[]) {
+    const localMode = isLocalStorageMode()
+    let ossCount = 0
+    let originFileSize = 0
+    let AMonthAgoSize = 0
+    let AQuarterAgoSize = 0
+    let AHalfYearAgoSize = 0
+    const fileSize = files.reduce((pre, v) => {
+      originFileSize += (+v.size || 0)
+      if (v.del || v.ossDelTime) {
+        return pre
+      }
+      const fsize = +v.size || 0
+      if (fsize) {
+        ossCount += 1
+      }
+      if (dayjs(v.date).isBefore(dayjs().subtract(1, 'month'))) {
+        AMonthAgoSize += fsize
+      }
+      if (dayjs(v.date).isBefore(dayjs().subtract(3, 'month'))) {
+        AQuarterAgoSize += fsize
+      }
+      if (dayjs(v.date).isBefore(dayjs().subtract(6, 'month'))) {
+        AHalfYearAgoSize += fsize
+      }
+      return pre + fsize
+    }, 0)
+
+    const limitSize = calculateSize((user.power === USER_POWER.SUPER
+      ? Math.max(1024, user?.size)
+      : user?.size) ?? 2)
+    const limitUpload = this.limitUploadBySpace(limitSize, fileSize)
+    const isAdmin = user.power === USER_POWER.SUPER
+    const emptyDownload = { count: 0, size: 0 }
+    const price = {
+      ossPrice: '0.00',
+      compressPrice: '0.00',
+      backhaulTrafficPrice: '0.00',
+      cdnPrice: '0.00',
+      total: '0.00',
+    }
+    return {
+      fileCount: files.length,
+      originFileSize,
+      ossCount,
+      limitSize: isAdmin ? '无限制' : formatSize(limitSize),
+      maxSize: limitSize,
+      limitUpload: isAdmin ? false : limitUpload,
+      limitSpace: limitUpload,
+      limitWallet: false,
+      percentage: percentageValue(fileSize, limitSize),
+      resources: formatSize(fileSize),
+      monthAgoSize: formatSize(AMonthAgoSize),
+      quarterAgoSize: formatSize(AQuarterAgoSize),
+      halfYearSize: formatSize(AHalfYearAgoSize),
+      onlineCount: 0,
+      usage: fileSize,
+      lastLoginTime: +new Date(user.loginTime) || 0,
+      oneFile: emptyDownload,
+      compressFile: emptyDownload,
+      templateFile: emptyDownload,
+      downloadCount: 0,
+      downloadSize: 0,
+      price,
+      cost: 0,
+      wallet: user.wallet || 0,
+      balance: (+user.wallet || 0).toFixed(2),
+      // 标记：费用尚未从完整计费路径算出（本机模式费用本就为 0）
+      _billingPending: !localMode,
+    }
+  }
+
   private normalizeFileForClient(file: Files) {
     return {
       ...file,
