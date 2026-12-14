@@ -722,6 +722,76 @@ export default class FileService {
   /**
    * 实际文件用了
    */
+  /**
+   * 仅当该文件相关 key 全部被七牛明确返回 612 时，回写 oss_del_time。
+   * 瞬态失败（非 200/612）不标记，避免误清理。
+   */
+  private async alignMissingOssDelTime(
+    files: Files[],
+    filesMap: Map<string, Qiniu.ItemInfo>,
+    absentKeys: Set<string>,
+    options?: { expireOverviewCache?: boolean },
+  ) {
+    if (isLocalStorageMode() || !files.length || !absentKeys.size)
+      return
+
+    const missingIds: number[] = []
+    for (const file of files) {
+      if (file.del || file.ossDelTime)
+        continue
+      if (file.storage === 'local')
+        continue
+      // 任一路径仍在 OSS：不标记
+      const ossKey = this.getOssKey(file)
+      if (filesMap.has(ossKey) || (file.categoryKey && filesMap.has(file.categoryKey)))
+        continue
+
+      const lookupKeys = this.qiniuService.collectLookupKeys(file)
+      if (!lookupKeys.length)
+        continue
+      // 参与查询的 key 必须全部确认 612，才视为对象已不存在
+      if (!lookupKeys.every(key => absentKeys.has(key)))
+        continue
+
+      missingIds.push(file.id)
+    }
+
+    if (!missingIds.length)
+      return
+
+    const now = new Date()
+    await this.fileRepository.updateSpecifyFields(
+      { id: In(missingIds) },
+      { ossDelTime: now },
+    )
+    const affectedUserIds = new Set<number>()
+    for (const file of files) {
+      if (!missingIds.includes(file.id))
+        continue
+      file.ossDelTime = now
+      affectedUserIds.add(file.userId)
+    }
+    // 用量等旁路对齐时失效 overview 缓存；getUserOverview 自身正在重算则不必
+    if (options?.expireOverviewCache) {
+      await Promise.all([...affectedUserIds].map(id => this.expireUserOverviewCache(id)))
+    }
+  }
+
+  private async loadOssFilesMapAndAlign(files: Files[]) {
+    const { filesMap, absentKeys } = await this.qiniuService.getFilesMap(files)
+    await this.alignMissingOssDelTime(files, filesMap, absentKeys)
+    return filesMap
+  }
+
+  /** 供超管列表等入口：对已查到的 612 key 批量回写 oss_del_time */
+  async markAbsentOssFiles(
+    files: Files[],
+    filesMap: Map<string, Qiniu.ItemInfo>,
+    absentKeys: Set<string>,
+  ) {
+    await this.alignMissingOssDelTime(files, filesMap, absentKeys)
+  }
+
   async getFileUsage(userId: number) {
     // 获取用户实际的文件
     const files = await this.fileRepository.findMany({
@@ -735,16 +805,19 @@ export default class FileService {
       }, 0)
     }
 
-    // 获取 OSS
-    const ossFilesMap = await this.qiniuService.getFilesMap(files)
+    // 获取 OSS（按 key stat，并对确认 612 的对象回写 oss_del_time）
+    const { filesMap, absentKeys } = await this.qiniuService.getFilesMap(files)
+    await this.alignMissingOssDelTime(files, filesMap, absentKeys, { expireOverviewCache: true })
 
     return files.reduce((pre, file) => {
+      if (file.ossDelTime)
+        return pre
       const ossKey = this.getOssKey(file)
       const { categoryKey } = file
 
       return (
         pre
-        + ((ossFilesMap.get(ossKey) || ossFilesMap.get(categoryKey))?.fsize || 0)
+        + ((filesMap.get(ossKey) || filesMap.get(categoryKey))?.fsize || 0)
       )
     }, 0)
   }
@@ -1727,7 +1800,7 @@ export default class FileService {
       })
     }
     if (!filesMap && !localMode) {
-      filesMap = await this.qiniuService.getFilesMap(files)
+      filesMap = await this.loadOssFilesMapAndAlign(files)
     }
     filesMap = filesMap || new Map<string, Qiniu.ItemInfo>()
     if (!downloadLog) {
@@ -1969,7 +2042,7 @@ export default class FileService {
 
     // 删除OSS上文件
     // TODO: 优化重复代码
-    this.qiniuService.batchDeleteFiles([...keys])
+    await this.qiniuService.batchDeleteFiles([...keys])
     await this.fileRepository.updateSpecifyFields({
       id: In(files.map(file => file.id)),
     }, {

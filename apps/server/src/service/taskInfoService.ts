@@ -286,7 +286,7 @@ export default class TaskInfoService {
         }
       }
       else {
-        this.qiniuService.deleteFiles(`easypicker2/${key}_template/`)
+        void this.qiniuService.deleteFiles(`easypicker2/${key}_template/`)
       }
     }
 

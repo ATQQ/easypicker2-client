@@ -21,7 +21,7 @@ import {
 } from 'flash-wolves'
 import { ObjectId } from 'mongodb'
 import { addAction, findAction, updateAction } from '@/db/actionDb'
-import { getFileOverviewCount } from '@/db/fileDb'
+import { getFileOverviewCount, getOssOverviewCount } from '@/db/fileDb'
 import {
   addBehavior,
   findLog,
@@ -389,12 +389,13 @@ export default class OverviewController {
     return log.data
   }
 
-  @Get('count', power)
-  async getDataOverview() {
+  /** 实际汇总（慢：Mongo 日志/PV/UV + 归档 list）；由缓存层调用 */
+  private async computeDataOverview() {
     const now = new Date()
     const nowDate = new Date(
       `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()} GMT+8`,
     )
+    const ossStorage = isLocalStorageMode() ? 'local' : 'qiniu'
     const [
       userCount,
       fileCount,
@@ -404,7 +405,7 @@ export default class OverviewController {
       todayPvCount,
       uv,
       todayUv,
-      ossFiles,
+      ossCount,
       compressData,
       tempTxtFilesData,
     ] = await Promise.all([
@@ -416,9 +417,16 @@ export default class OverviewController {
       findLogCountWithTimeRange({ type: 'pv' }, nowDate),
       findLogDistinctCount('data.ip', { type: 'pv' }),
       findLogDistinctCount('data.ip', { type: 'pv' }, nowDate),
-      isLocalStorageMode() ? Promise.resolve([]) : SuperService.getOssFiles(),
-      isLocalStorageMode() ? Promise.resolve([]) : SuperService.getCachedFileKeys('easypicker2/temp_package'),
-      isLocalStorageMode() ? Promise.resolve([]) : SuperService.getCachedFileKeys('1').then(v => v.filter(v => tempTxtFileReg.test(v.key))),
+      getOssOverviewCount(ossStorage),
+      // 归档 list 失败时不影响记录/OSS 等库表指标，且失败结果不会写入缓存
+      isLocalStorageMode()
+        ? Promise.resolve([])
+        : SuperService.getCachedFileKeys('easypicker2/temp_package').catch(() => []),
+      isLocalStorageMode()
+        ? Promise.resolve([])
+        : SuperService.getCachedFileKeys('1')
+            .then(v => v.filter(item => tempTxtFileReg.test(item.key)))
+            .catch(() => []),
     ])
     const tempFiles = compressData.concat(tempTxtFilesData)
     const expiredFiles = tempFiles.filter(item =>
@@ -437,8 +445,8 @@ export default class OverviewController {
           size: formatSize(fileCount.size),
         },
         oss: {
-          sum: ossFiles.length,
-          size: formatSize(ossFiles.reduce((sum, f) => sum + f.fsize, 0)),
+          sum: ossCount.sum,
+          size: formatSize(ossCount.size),
         },
       },
       log: {
@@ -466,6 +474,12 @@ export default class OverviewController {
         },
       },
     }
+  }
+
+  @Get('count', power)
+  async getDataOverview() {
+    // 命中缓存秒回；软过期后台单飞刷新；未命中时并发请求共享同一次计算
+    return SuperService.getOverviewCountCached(() => this.computeDataOverview())
   }
 
   @Post('request-metrics', power)
@@ -658,12 +672,13 @@ export default class OverviewController {
       })
       return
     }
-    // 清理过期压缩文件
+    // 清理过期压缩文件（完整翻页列举 + 可 await 的批量删除）
     const compressData = await getFileKeys('easypicker2/temp_package')
     const expired = compressData
       .filter(item => this.isExpiredCompressSource(item.putTime / 10000))
       .map(v => v.key)
-    await batchDeleteFiles(expired, req)
+    if (expired.length)
+      await batchDeleteFiles(expired, req)
 
     // 清理txt临时文件
     const txtFiles = (await getFileKeys('1')).filter(v =>
@@ -672,7 +687,8 @@ export default class OverviewController {
     const expiredTxt = txtFiles
       .filter(item => this.isExpiredCompressSource(item.putTime / 10000))
       .map(v => v.key)
-    await batchDeleteFiles(expiredTxt, req)
+    if (expiredTxt.length)
+      await batchDeleteFiles(expiredTxt, req)
     await SuperService.expireDefaultOssListCaches()
     addBehavior(req, {
       module: 'super',

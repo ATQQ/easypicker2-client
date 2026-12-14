@@ -44,14 +44,45 @@ interface QiniuStorageModeOptions {
   allowInLocalMode?: boolean
 }
 
+const QINIU_BATCH_LIMIT = 1000
+
+function createQiniuConfig() {
+  return new qiniu.conf.Config({ zone: bucketZone })
+}
+
+function createBucketManager() {
+  return new qiniu.rs.BucketManager(mac, createQiniuConfig())
+}
+
+/** listPrefix / put 回调里 err 可能是 Error、字符串或可序列化对象 */
+function qiniuSdkErrMessage(err: unknown, body?: unknown): string | undefined {
+  if (body && typeof body === 'object' && body !== null && 'error' in body && (body as { error?: unknown }).error != null) {
+    return String((body as { error?: unknown }).error)
+  }
+  if (err == null)
+    return undefined
+  if (typeof err === 'string')
+    return err
+  if (err instanceof Error)
+    return err.message || String(err)
+  return String(err)
+}
+
+function toQiniuError(err: unknown, body?: unknown, fallback = 'qiniu request failed') {
+  const message = qiniuSdkErrMessage(err, body) || fallback
+  return err instanceof Error ? err : new Error(message)
+}
+
+function isHttpSuccessFamily(statusCode?: number) {
+  return statusCode != null && Number.parseInt(`${statusCode / 100}`, 10) === 2
+}
+
 export function createDownloadUrl(key: string, expiredTime = getDeadline(), options: QiniuStorageModeOptions = {}): string {
   if (isLocalStorageMode() && !options.allowInLocalMode) {
     return ''
   }
-  // 七牛云相关
-  const config = new qiniu.conf.Config()
   // 鉴权的内容，请求的时候生成，避免过期
-  const bucketManager = new qiniu.rs.BucketManager(mac, config)
+  const bucketManager = createBucketManager()
 
   const paths = key.split('/')
   const url = bucketManager.privateDownloadUrl(privateBucketDomain,
@@ -72,63 +103,101 @@ export function getUploadToken(options: QiniuStorageModeOptions = {}): string {
   return putPolicy.uploadToken(mac)
 }
 
-export function deleteFiles(prefix: string): void {
-  if (isLocalStorageMode()) {
-    return
+/**
+ * 按 prefix 全量列举（marker 翻页），失败上抛，禁止静默返回空数组
+ */
+export function listPrefixAll(prefix: string, options: QiniuStorageModeOptions = {}): Promise<Qiniu.ItemInfo[]> {
+  if (isLocalStorageMode() && !options.allowInLocalMode) {
+    return Promise.resolve([])
   }
-  const config = new qiniu.conf.Config()
-  const bucketManager = new qiniu.rs.BucketManager(mac, config)
-  bucketManager.listPrefix(bucket, {
-    limit: 1000,
-    prefix,
-  }, (err, respBody) => {
-    const files: any[] = respBody.items
-    // 使用批量删除接口
-    batchDeleteFiles(files.map(f => f.key))
+  const bucketManager = createBucketManager()
+  const data: Qiniu.ItemInfo[] = []
+  let marker = ''
+
+  return new Promise((resolve, reject) => {
+    const analyze = () => {
+      const ops: { limit: number, prefix: string, marker?: string } = {
+        limit: 1000,
+        prefix,
+      }
+      if (marker)
+        ops.marker = marker
+
+      bucketManager.listPrefix(bucket, ops, (err, respBody, respInfo) => {
+        if (err) {
+          reject(toQiniuError(err, respBody, `listPrefix failed: ${prefix}`))
+          return
+        }
+        if (respInfo && !isHttpSuccessFamily(respInfo.statusCode)) {
+          reject(toQiniuError(null, respBody, `listPrefix status ${respInfo.statusCode}: ${prefix}`))
+          return
+        }
+        data.push(...(respBody?.items || []))
+        if (respBody?.marker) {
+          marker = respBody.marker
+          analyze()
+          return
+        }
+        resolve(data)
+      })
+    }
+    analyze()
   })
 }
 
-export function batchDeleteFiles(keys: string[], req?: FWRequest) {
+export async function deleteFiles(prefix: string): Promise<void> {
   if (isLocalStorageMode()) {
+    return
+  }
+  const files = await listPrefixAll(prefix)
+  await batchDeleteFiles(files.map(f => f.key))
+}
+
+export async function batchDeleteFiles(keys: string[], req?: FWRequest, options: QiniuStorageModeOptions = {}): Promise<void> {
+  if (isLocalStorageMode() && !options.allowInLocalMode) {
     return
   }
   if (!keys.length)
     return
-  const config = new qiniu.conf.Config()
-  const delOptions = keys.map(k => qiniu.rs.deleteOp(bucket, k))
-  const bucketManager = new qiniu.rs.BucketManager(mac, config)
-  bucketManager.batch(delOptions, (err, respBody, respInfo) => {
-    if (err) {
-      console.log(err)
-      addErrorLog(req, `批量删除异常: ${err.message}`, err.stack)
-      // throw err;
-    }
-    else {
-      // 200 is success, 298 is part success
-      if (Number.parseInt(`${respInfo.statusCode / 100}`, 10) === 2) {
-        respBody.forEach((item) => {
-          if ((+item.code) !== 200) {
-            if (req) {
-              addErrorLog(req, `${item.code}\t${item.data.error}`, item)
+
+  const bucketManager = createBucketManager()
+  for (let i = 0; i < keys.length; i += QINIU_BATCH_LIMIT) {
+    const chunk = keys.slice(i, i + QINIU_BATCH_LIMIT)
+    const delOptions = chunk.map(k => qiniu.rs.deleteOp(bucket, k))
+    await new Promise<void>((resolve, reject) => {
+      bucketManager.batch(delOptions, (err, respBody, respInfo) => {
+        if (err) {
+          console.log(err)
+          if (req)
+            addErrorLog(req, `批量删除异常: ${err.message}`, err.stack)
+          reject(toQiniuError(err, respBody, 'batch delete failed'))
+          return
+        }
+        // 200 is success, 298 is part success
+        if (isHttpSuccessFamily(respInfo?.statusCode)) {
+          respBody?.forEach((item) => {
+            if ((+item.code) !== 200 && req) {
+              addErrorLog(req, `${item.code}\t${item.data?.error}`, item)
             }
-          }
-        })
-      }
-      else {
-        console.log(respInfo.deleteusCode)
+          })
+          resolve()
+          return
+        }
+        console.log(respInfo?.statusCode)
         console.log(respBody)
-        addErrorLog(req, `批量删除异常: ${respInfo.deleteusCode}`, respBody)
-      }
-    }
-  })
+        if (req)
+          addErrorLog(req, `批量删除异常: ${respInfo?.statusCode}`, respBody)
+        reject(toQiniuError(null, respBody, `batch delete status ${respInfo?.statusCode}`))
+      })
+    })
+  }
 }
 
 export function deleteObjByKey(key: string, req?: FWRequest, options: QiniuStorageModeOptions = {}): void {
   if (isLocalStorageMode() && !options.allowInLocalMode) {
     return
   }
-  const config = new qiniu.conf.Config()
-  const bucketManager = new qiniu.rs.BucketManager(mac, config)
+  const bucketManager = createBucketManager()
   bucketManager.delete(bucket, key, (err) => {
     if (err) {
       console.log('------删除失败 start-------')
@@ -147,8 +216,7 @@ export function judgeFileIsExist(key: string, options: QiniuStorageModeOptions =
     return Promise.resolve(false)
   }
   return new Promise((res) => {
-    const config = new qiniu.conf.Config()
-    const bucketManager = new qiniu.rs.BucketManager(mac, config)
+    const bucketManager = createBucketManager()
     bucketManager.stat(bucket, key, (err, respBody, respInfo) => {
       if (respInfo?.statusCode) {
         res(respInfo.statusCode !== 612)
@@ -180,140 +248,20 @@ function mergeRequest<T extends (...args: unknown[]) => Promise<unknown>>(
   return cb as T
 }
 
-// 同 prefix 缓存，避免重复请求
+// 同 prefix 短时合并请求，避免并发重复 list
 export const getOSSFiles = mergeRequest((prefix: string, options: QiniuStorageModeOptions = {}): Promise<Qiniu.ItemInfo[]> => {
-  if (isLocalStorageMode() && !options.allowInLocalMode) {
-    return Promise.resolve([])
-  }
-  let data = []
-  let marker = ''
-  const ops: any = {
-    limit: 1000,
-    prefix,
-  }
-  return new Promise((res) => {
-    const analyze = () => {
-      const config = new qiniu.conf.Config()
-      const bucketManager = new qiniu.rs.BucketManager(mac, config)
-      if (ops) {
-        ops.marker = marker
-      }
-      bucketManager.listPrefix(bucket, ops, (err, respBody) => {
-        data = data.concat(respBody?.items || [])
-        if (respBody?.marker) {
-          marker = respBody.marker
-          analyze()
-        }
-        else {
-          res(data)
-        }
-      })
-    }
-    analyze()
-  })
+  return listPrefixAll(prefix, options)
 })
 
-export function getFileKeys(prefix: string): Promise<Qiniu.ItemInfo[]> {
-  if (isLocalStorageMode()) {
-    return Promise.resolve([])
-  }
-  return new Promise((res) => {
-    const config = new qiniu.conf.Config()
-    const bucketManager = new qiniu.rs.BucketManager(mac, config)
-    bucketManager.listPrefix(bucket, {
-      prefix,
-    }, (err, respBody) => {
-      res(respBody?.items || [])
-    })
-  })
-}
-
-export function makeZipByPrefixWithKeys(prefix: string, zipName: string, keys: string[] = []): Promise<string> {
-  if (isLocalStorageMode()) {
-    return Promise.reject(new Error('local storage mode does not support qiniu archive'))
-  }
-  return new Promise((res) => {
-    const config = new qiniu.conf.Config()
-    const bucketManager = new qiniu.rs.BucketManager(mac, config)
-
-    bucketManager.listPrefix(bucket, {
-      // TODO:改进
-      limit: 1000,
-      prefix,
-    }, (err, respBody) => {
-      const files: any[] = respBody.items
-      // 删除旧的压缩文件
-      deleteFiles(`${prefix.slice(0, -1)}_package/`)
-      const names = []
-      // 上传内容,过滤掉数据库中不存在的
-      const content = files.filter(file => keys.includes(file.key)).map((file) => {
-        // 拼接原始url
-        // 链接加密并进行Base64编码，别名去除前缀目录。
-        const keyInfo = getKeyInfo(file.key)
-        const { name, ext } = keyInfo
-        let { base } = keyInfo
-
-        // 判断别名是否存在,存在则后缀+数字自增
-        let i = 1
-        while (names.includes(base)) {
-          base = `${name}_${i}${ext}`
-          i += 1
-        }
-        names.push(base)
-        // 判断别名是否存在,存在则后缀+数字自增
-        const safeUrl = `/url/${urlsafeBase64Encode(createDownloadUrl(file.key))}/alias/${urlsafeBase64Encode(base)}`
-        return safeUrl
-      }).join('\n')
-      const config = new qiniu.conf.Config({ zone: bucketZone })
-      const formUploader = new qiniu.form_up.FormUploader(config)
-      const putExtra = new qiniu.form_up.PutExtra()
-      const key = `${Date.now()}-${~~(Math.random() * 1000)}.txt`
-
-      formUploader.put(getUploadToken(), key, content, putExtra, (respErr, respBody, respInfo) => {
-        if (respErr) {
-          throw respErr
-        }
-        if (respInfo.statusCode == 200) {
-          const { key } = respBody
-          // 执行压缩
-          const zipKey = urlsafeBase64Encode(`${bucket}:${prefix.substring(0, prefix.length - 1)}_package/${zipName}.zip`)
-
-          const fops = `mkzip/4/encoding/${urlsafeBase64Encode('gbk')}|saveas/${zipKey}`
-          const operManager = new qiniu.fop.OperationManager(mac, config)
-          const pipeline = '' // 使用公共队列
-          // 强制覆盖已有同名文件
-          const options = { force: false }
-          operManager.pfop(bucket, key, [fops], pipeline, options, (err, respBody, respInfo) => {
-            if (err) {
-              throw err
-            }
-            if (respInfo.statusCode == 200) {
-              // 可直接通过statusUrl查询处理状态
-              const statusUrl = `http://api.qiniu.com/status/get/prefop?id=${respBody.persistentId}`
-              console.log(statusUrl)
-              // 这里只返回任务id，转由客户端发请求查询
-              res(respBody.persistentId)
-            }
-            else {
-              console.log(respInfo.statusCode)
-              console.log(respBody)
-            }
-          })
-        }
-        else {
-          console.log(respInfo.statusCode)
-          console.log(respBody)
-        }
-      })
-    })
-  })
+export function getFileKeys(prefix: string, options: QiniuStorageModeOptions = {}): Promise<Qiniu.ItemInfo[]> {
+  return listPrefixAll(prefix, options)
 }
 
 export function makeZipWithKeys(keys: string[], zipName: string, options: QiniuStorageModeOptions = {}): Promise<string> {
   if (isLocalStorageMode() && !options.allowInLocalMode) {
     return Promise.reject(new Error('local storage mode does not support qiniu archive'))
   }
-  return new Promise((res) => {
+  return new Promise((res, rej) => {
     const names = []
     const content = keys.map((key) => {
       // 拼接原始url
@@ -337,7 +285,7 @@ export function makeZipWithKeys(keys: string[], zipName: string, options: QiniuS
       const safeUrl = `/url/${urlsafeBase64Encode(createDownloadUrl(key, undefined, { allowInLocalMode: options.allowInLocalMode }))}/alias/${urlsafeBase64Encode(base)}`
       return safeUrl
     }).join('\n')
-    const config = new qiniu.conf.Config({ zone: bucketZone })
+    const config = createQiniuConfig()
     const formUploader = new qiniu.form_up.FormUploader(config)
     const putExtra = new qiniu.form_up.PutExtra()
     const inputKey = `${Date.now()}-${~~(Math.random() * 1000)}.txt`
@@ -345,7 +293,8 @@ export function makeZipWithKeys(keys: string[], zipName: string, options: QiniuS
     // 上传文本内容触发归档任务
     formUploader.put(getUploadToken({ allowInLocalMode: options.allowInLocalMode }), inputKey, content, putExtra, (respErr, respBody, respInfo) => {
       if (respErr) {
-        throw respErr
+        rej(toQiniuError(respErr, respBody, 'upload mkzip input failed'))
+        return
       }
       if (respInfo.statusCode == 200) {
         const { key } = respBody
@@ -356,28 +305,29 @@ export function makeZipWithKeys(keys: string[], zipName: string, options: QiniuS
         const operManager = new qiniu.fop.OperationManager(mac, config)
         const pipeline = '' // 使用公共队列
         // 强制覆盖已有同名文件
-        const options = { force: false }
-        operManager.pfop(bucket, key, [fops], pipeline, options, (err, respBody, respInfo) => {
+        const pfopOptions = { force: false }
+        operManager.pfop(bucket, key, [fops], pipeline, pfopOptions, (err, pfopBody, pfopInfo) => {
           if (err) {
-            throw err
+            rej(toQiniuError(err, pfopBody, 'pfop failed'))
+            return
           }
-          if (respInfo.statusCode == 200) {
+          if (pfopInfo.statusCode == 200) {
             // 可直接通过statusUrl查询处理状态
-            const statusUrl = `http://api.qiniu.com/status/get/prefop?id=${respBody.persistentId}`
+            const statusUrl = `http://api.qiniu.com/status/get/prefop?id=${pfopBody.persistentId}`
             console.log(statusUrl)
             // 这里只返回任务id，转由客户端发请求查询
-            res(respBody.persistentId)
+            res(pfopBody.persistentId)
+            return
           }
-          else {
-            console.log(respInfo.statusCode)
-            console.log(respBody)
-          }
+          console.log(pfopInfo.statusCode)
+          console.log(pfopBody)
+          rej(toQiniuError(null, pfopBody, `pfop status ${pfopInfo.statusCode}`))
         })
+        return
       }
-      else {
-        console.log(respInfo.statusCode)
-        console.log(respBody)
-      }
+      console.log(respInfo.statusCode)
+      console.log(respBody)
+      rej(toQiniuError(null, respBody, `upload mkzip input status ${respInfo.statusCode}`))
     })
   })
 }
@@ -389,24 +339,24 @@ export function checkFopTaskStatus(persistentId: string, options: QiniuStorageMo
       error: 'local storage mode does not support qiniu archive',
     })
   }
-  const config = new qiniu.conf.Config()
-  const operManager = new qiniu.fop.OperationManager(null, config)
-  return new Promise((res) => {
+  const operManager = new qiniu.fop.OperationManager(null, createQiniuConfig())
+  return new Promise((res, rej) => {
     operManager.prefop(persistentId, (err, respBody, respInfo) => {
       if (err) {
         console.log(err)
-        throw err
+        rej(toQiniuError(err, respBody, 'prefop failed'))
+        return
       }
       if (respInfo.statusCode == 200) {
         // 结构 ![图片](http://img.cdn.sugarat.top/mdImg/MTYxMjg0MTQyODQ1Mg==612841428452)
         const item = respBody.items[0]
         const { code, key, desc, error } = item
         res({ code, key, desc, error })
+        return
       }
-      else {
-        console.log(respInfo.statusCode)
-        console.log(respBody)
-      }
+      console.log(respInfo.statusCode)
+      console.log(respBody)
+      rej(toQiniuError(null, respBody, `prefop status ${respInfo.statusCode}`))
     })
   })
 }
@@ -423,55 +373,45 @@ interface FileStat {
   }
 }
 /**
- * 批量查询文件状态
+ * 批量查询文件状态（按 1000 分片）
  */
-export function batchFileStatus(keys: string[], options: QiniuStorageModeOptions = {}): Promise<FileStat[]> {
+export async function batchFileStatus(keys: string[], options: QiniuStorageModeOptions = {}): Promise<FileStat[]> {
   if (isLocalStorageMode() && !options.allowInLocalMode) {
-    return Promise.resolve(keys.map(() => ({
+    return keys.map(() => ({
       code: 612,
       data: {
         error: 'local storage mode',
       },
-    })))
+    }))
   }
-  return new Promise((resolve, reject) => {
-    if (keys.length === 0) {
-      resolve([])
-      return
-    }
-    const statOperations = keys.map(k => qiniu.rs.statOp(bucket, k))
-    const config = new qiniu.conf.Config()
-    const bucketManager = new qiniu.rs.BucketManager(mac, config)
-    bucketManager.batch(statOperations, (err, respBody, respInfo) => {
-      if (err) {
-        reject(err)
-      }
-      else {
-        // 200 is success, 298 is part success
-        if (Number.parseInt(`${respInfo.statusCode / 100}`) == 2) {
-          resolve(respBody)
-        }
-        else {
-          console.log(respInfo.statusCode)
-          console.log(respBody)
-        }
-      }
-    })
-  })
-}
+  if (keys.length === 0) {
+    return []
+  }
 
-/** listPrefix / put 回调里 err 可能是 Error、字符串或可序列化对象 */
-function qiniuSdkErrMessage(err: unknown, body?: { error?: string } | null): string | undefined {
-  const fromBody = body && typeof body === 'object' && body.error != null ? String(body.error) : undefined
-  if (fromBody)
-    return fromBody
-  if (err == null)
-    return undefined
-  if (typeof err === 'string')
-    return err
-  if (err instanceof Error)
-    return err.message || String(err)
-  return String(err)
+  const bucketManager = createBucketManager()
+  const results: FileStat[] = []
+  for (let i = 0; i < keys.length; i += QINIU_BATCH_LIMIT) {
+    const chunk = keys.slice(i, i + QINIU_BATCH_LIMIT)
+    const statOperations = chunk.map(k => qiniu.rs.statOp(bucket, k))
+    const chunkResult = await new Promise<FileStat[]>((resolve, reject) => {
+      bucketManager.batch(statOperations, (err, respBody, respInfo) => {
+        if (err) {
+          reject(toQiniuError(err, respBody, 'batch stat failed'))
+          return
+        }
+        // 200 is success, 298 is part success
+        if (isHttpSuccessFamily(respInfo?.statusCode)) {
+          resolve(respBody || [])
+          return
+        }
+        console.log(respInfo?.statusCode)
+        console.log(respBody)
+        reject(toQiniuError(null, respBody, `batch stat status ${respInfo?.statusCode}`))
+      })
+    })
+    results.push(...chunkResult)
+  }
+  return results
 }
 
 export function getQiniuStatus() {
@@ -492,7 +432,7 @@ export function getQiniuStatus() {
       })
       return
     }
-    const config = new qiniu.conf.Config({ zone: bucketZone })
+    const config = createQiniuConfig()
     const bucketManager = new qiniu.rs.BucketManager(mac, config)
     bucketManager.listPrefix(bucket, {
       prefix: 'easypicker2/',
@@ -548,8 +488,7 @@ export function mvOssFile(oldKey: string, newKey: string, req?: FWRequest) {
   if (isLocalStorageMode()) {
     return Promise.resolve(false)
   }
-  const config = new qiniu.conf.Config()
-  const bucketManager = new qiniu.rs.BucketManager(mac, config)
+  const bucketManager = createBucketManager()
   const srcBucket = qiniuConfig.bucketName
   const destBucket = qiniuConfig.bucketName
   // 强制覆盖已有同名文件

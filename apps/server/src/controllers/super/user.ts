@@ -135,9 +135,12 @@ export default class SuperUserController {
     // 获取文件数据
     const files = await this.fileRepository.findMany({})
     const { moneyStartDay } = LocalUserDB.getSiteConfig()
-    const filesMap = isLocalStorageMode()
-      ? new Map<string, Qiniu.ItemInfo>()
+    const { filesMap, absentKeys } = isLocalStorageMode()
+      ? { filesMap: new Map<string, Qiniu.ItemInfo>(), absentKeys: new Set<string>() }
       : await this.qiniuService.getFilesMap(files)
+    if (!isLocalStorageMode()) {
+      await this.fileService.markAbsentOssFiles(files, filesMap, absentKeys)
+    }
     const downloadLog = await this.fileService.downloadLog('', {
       startTime: new Date(moneyStartDay),
     })
@@ -228,7 +231,7 @@ export default class SuperUserController {
         '如有特殊疑问，或者以后不希望被清理，请联系系统管理员Thanks♪(･ω･)ﾉ',
       ]),
     )
-    batchDeleteFiles(delKeys)
+    await batchDeleteFiles(delKeys)
 
     // 更新OSS资源移除时间
     await this.fileRepository.updateSpecifyFields({

@@ -13,15 +13,18 @@ export function setRedisValue(k: string, v: string, expiredTime = -1) {
   })
 }
 
-export function getRedisVal(k: string, originCallback?: any): Promise<string> {
+export function getRedisVal(k: string, originCallback?: any, cacheSeconds = DEFAULT_CACHE_SECONDS): Promise<string> {
   return new Promise((resolve) => {
     const v = storage.getItem(k)
     if (v?.value) {
       resolve(v.value)
       // 异步更新数据逻辑
       if (typeof originCallback === 'function') {
-        originCallback().then((v) => {
-          setRedisValue(k, JSON.stringify(v), 60 * 60 * 24 * 7)
+        originCallback().then((fresh) => {
+          setRedisValue(k, JSON.stringify(fresh), cacheSeconds)
+        }).catch((err) => {
+          // 刷新失败不覆盖已有缓存，避免失败结果污染
+          console.warn(`[kv] 异步刷新失败: ${k}`, err instanceof Error ? err.message : err)
         })
       }
       return
@@ -33,12 +36,14 @@ export function getRedisVal(k: string, originCallback?: any): Promise<string> {
         }
         if (!reply && typeof originCallback === 'function') {
           originCallback()
-            .then((v) => {
-              const str = JSON.stringify(v)
-              setRedisValue(k, str, DEFAULT_CACHE_SECONDS)
+            .then((fresh) => {
+              const str = JSON.stringify(fresh)
+              setRedisValue(k, str, cacheSeconds)
               resolve(str)
             })
-            .catch(() => {
+            .catch((err) => {
+              // 拉取失败不缓存，交由调用方处理（resolve 空让上层走 defaultValue）
+              console.warn(`[kv] 回源失败: ${k}`, err instanceof Error ? err.message : err)
               resolve(reply)
             })
         }
@@ -56,8 +61,9 @@ export function getRedisValueJSON<T>(
   k: string,
   defaultValue: T,
   originCallback?: any,
+  cacheSeconds = DEFAULT_CACHE_SECONDS,
 ): Promise<T> {
-  return getRedisVal(k, originCallback).then(async (v) => {
+  return getRedisVal(k, originCallback, cacheSeconds).then(async (v) => {
     if (!v) {
       return (defaultValue ?? null) as T
     }
@@ -74,7 +80,7 @@ export function getRedisValueJSON<T>(
         try {
           const fresh = await originCallback()
           const str = JSON.stringify(fresh)
-          await setRedisValue(k, str, DEFAULT_CACHE_SECONDS)
+          await setRedisValue(k, str, cacheSeconds)
           return fresh as T
         }
         catch (e) {

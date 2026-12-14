@@ -42,6 +42,21 @@ export async function getFileOverviewCount(start: Date) {
   }
 }
 
+/** 活跃 OSS/本机对象：未软删且未标记 oss_del_time */
+export async function getOssOverviewCount(storage: 'qiniu' | 'local') {
+  const [row] = await query<{
+    sum: number
+    size: number
+  }[]>(
+    'select count(*) as sum, coalesce(sum(size), 0) as size from files where del = 0 and oss_del_time is null and storage = ?',
+    storage,
+  )
+  return {
+    sum: Number(row?.sum || 0),
+    size: Number(row?.size || 0),
+  }
+}
+
 function formatMysqlDate(date: Date) {
   const pad = (n: number) => `${n}`.padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
