@@ -135,24 +135,43 @@ export default class SuperUserController {
     // 获取文件数据
     const files = await this.fileRepository.findMany({})
     const { moneyStartDay } = LocalUserDB.getSiteConfig()
-    const { filesMap, absentKeys } = isLocalStorageMode()
-      ? { filesMap: new Map<string, Qiniu.ItemInfo>(), absentKeys: new Set<string>() }
-      : await this.qiniuService.getFilesMap(files)
+
+    let filesMap = new Map<string, Qiniu.ItemInfo>()
     if (!isLocalStorageMode()) {
-      await this.fileService.markAbsentOssFiles(files, filesMap, absentKeys)
+      try {
+        const lookup = await this.qiniuService.getFilesMap(files)
+        filesMap = lookup.filesMap
+        // 对齐不要拖垮列表：后台执行，失败只打日志
+        void this.fileService.markAbsentOssFiles(files, filesMap, lookup.absentKeys)
+          .catch((err) => {
+            console.warn('[super/user/list] OSS 对齐失败', err instanceof Error ? err.message : err)
+          })
+      }
+      catch (err) {
+        console.warn('[super/user/list] 拉取 OSS 状态失败，用量按空 map 继续', err instanceof Error ? err.message : err)
+      }
     }
+
     const downloadLog = await this.fileService.downloadLog('', {
       startTime: new Date(moneyStartDay),
     })
     // 遍历用户，获取文件数和占用空间数据
     for (const user of users) {
       const fileInfo = files.filter(file => file.userId === user.id)
-      const overviewData = await this.fileService.getCachedUserOverview(user, {
-        files: fileInfo,
-        filesMap,
-        downloadLog: downloadLog.filter(v => v.data?.info?.data?.account === user.account),
-      })
-      Object.assign(user, overviewData)
+      try {
+        const overviewData = await this.fileService.getCachedUserOverview(user, {
+          files: fileInfo,
+          filesMap,
+          downloadLog: downloadLog.filter(v => v.data?.info?.data?.account === user.account),
+        })
+        Object.assign(user, overviewData)
+      }
+      catch (err) {
+        console.warn(
+          `[super/user/list] 用户 ${user.id} overview 失败，跳过用量字段`,
+          err instanceof Error ? err.message : err,
+        )
+      }
     }
     const sumCost = users.reduce((acc, cur: any) => acc + cur.cost, 0)
     return {
