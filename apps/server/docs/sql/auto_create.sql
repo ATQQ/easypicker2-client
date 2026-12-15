@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS `user` (
   `open_time` timestamp NULL DEFAULT NULL COMMENT '解封时间',
   `size` INT(11) NOT NULL DEFAULT '2' COMMENT '可支配空间上限GB',
   `wallet` DECIMAL(10,2) NOT NULL DEFAULT '2.00' COMMENT '钱包余额',
+  `last_billing_day` bigint(20) DEFAULT NULL COMMENT '已结算至该时间戳(ms)，下次从此开始计费',
   `email` varchar(128) DEFAULT NULL COMMENT '邮箱',
   `email_verified` tinyint(4) NOT NULL DEFAULT '0' COMMENT '邮箱已验证',
   `notify_on_submit` tinyint(4) NOT NULL DEFAULT '0' COMMENT '新提交时邮件通知任务属主'

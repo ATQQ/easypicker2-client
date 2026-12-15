@@ -2105,7 +2105,11 @@ export default class FileService {
   }>) {
     let { files, filesMap, downloadLog } = options || {}
     const localMode = isLocalStorageMode()
-    const billingStartDay = options?.moneyStartDay ?? LocalUserDB.getSiteConfig().moneyStartDay
+    const userBillingStart = Number(user.lastBillingDay)
+    const billingStartDay = options?.moneyStartDay
+      ?? (Number.isFinite(userBillingStart) && userBillingStart > 0
+        ? userBillingStart
+        : LocalUserDB.getSiteConfig().moneyStartDay)
     if (!files) {
       files = await this.fileRepository.findMany({
         userId: user.id,

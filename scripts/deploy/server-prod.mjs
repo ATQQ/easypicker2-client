@@ -19,7 +19,8 @@ const remoteServerDir = `${baseServerDir}/${fullOrigin}/${destDir}`
 await $`pnpm server:build`
 
 await $`echo ==🔧 压缩服务端代码 ==`
-await $`tar -zvcf ${compressPkgName} -C ${serverDir} dist package.json ecosystem.config.cjs scripts/kite/post-deploy-pm2.sh`
+// docs/schema 必须随包上线：启动时 autoSyncSchemaOnStartup 依赖 mysql-schema.json 做 ADD COLUMN
+await $`tar -zvcf ${compressPkgName} -C ${serverDir} dist docs package.json ecosystem.config.cjs scripts/kite/post-deploy-pm2.sh`
 
 await $`echo ==🚀 上传到服务器 ==`
 await $`scp ${compressPkgName} ${user}@${origin}:./`

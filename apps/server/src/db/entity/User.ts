@@ -50,6 +50,13 @@ export class User {
   @Column({ type: 'decimal', precision: 10, scale: 2 })
   wallet: string
 
+  @Column('bigint', {
+    nullable: true,
+    name: 'last_billing_day',
+    comment: '已结算至该时间戳(ms)，下次从此开始计费',
+  })
+  lastBillingDay: number | null
+
   @Column('varchar', { length: 128, nullable: true, comment: '邮箱' })
   email: string | null
 

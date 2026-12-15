@@ -60,6 +60,10 @@ export interface User {
    */
   size?: number
   wallet?: number
+  /**
+   * 已结算至该时间戳(ms)，下次从此开始计费；空则回退站点 moneyStartDay
+   */
+  lastBillingDay?: number | null
   email?: string | null
   emailVerified?: number
   notifyOnSubmit?: number

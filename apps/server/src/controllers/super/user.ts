@@ -540,7 +540,7 @@ export default class SuperUserController {
     const normalUsers = users.filter(user => user.power === USER_POWER.NORMAL)
     const taskId = getUniqueKey()
 
-    // 立即推进结算起点，避免后续业务页面在异步任务执行期间仍按旧周期计费
+    // 立即推进站点结算起点（新用户/展示用）；已有用户以 lastBillingDay 为准，失败不会丢窗口
     const site = LocalUserDB.getSiteConfig()
     await LocalUserDB.updateUserConfig(
       {
@@ -617,10 +617,16 @@ export default class SuperUserController {
         filesByUserId.set(file.userId, [file])
     }
 
+    // 预取窗口取「各用户未结算起点」的最早值，避免失败用户重试时日志被截断
+    const earliestBillingStart = normalUsers.reduce((min, u) => {
+      const start = Number(u.lastBillingDay) || oldMoneyStartDay
+      return start < min ? start : min
+    }, oldMoneyStartDay)
+
     let downloadLogsByAccount = new Map<string, import('@/db/model/log').Log[]>()
     try {
       downloadLogsByAccount = await this.fileService.prefetchSettleDownloadLogs(
-        new Date(oldMoneyStartDay),
+        new Date(earliestBillingStart),
       )
     }
     catch (err) {
@@ -632,12 +638,14 @@ export default class SuperUserController {
     }
 
     for (const user of normalUsers) {
+      // 有个人游标用个人的；没有则用本轮关闭的全局起点（失败时会写回，避免站点推进后丢窗口）
+      const periodStart = Number(user.lastBillingDay) || oldMoneyStartDay
       try {
         const files = filesByUserId.get(user.id) || []
         const downloadLog = downloadLogsByAccount.get(user.account) || []
         const filesMap = this.fileService.buildDbFilesMapForBilling(files)
         const overview = await this.fileService.getUserOverview(user, {
-          moneyStartDay: oldMoneyStartDay,
+          moneyStartDay: periodStart,
           files,
           filesMap,
           downloadLog,
@@ -645,6 +653,9 @@ export default class SuperUserController {
         const cost = Number(overview?.cost || 0)
 
         if (!Number.isFinite(cost) || cost <= 0) {
+          user.lastBillingDay = newMoneyStartDay
+          await this.userRepository.update(user)
+          await this.fileService.expireUserOverviewCache(user.id)
           skippedCount += 1
           continue
         }
@@ -652,6 +663,7 @@ export default class SuperUserController {
         const oldWallet = user.wallet || '0.00'
         const nextWallet = Number(user.wallet || 0) - cost
         user.wallet = nextWallet.toFixed(2)
+        user.lastBillingDay = newMoneyStartDay
         await this.userRepository.update(user)
         await this.fileService.expireUserOverviewCache(user.id)
 
@@ -669,11 +681,21 @@ export default class SuperUserController {
             oldWallet,
             cost: cost.toFixed(2),
             newWallet: user.wallet,
+            periodStart,
+            lastBillingDay: newMoneyStartDay,
           },
         })
       }
       catch (err) {
         errorCount += 1
+        // 失败用户钉住未结算起点，下次仍从 periodStart 计，不跟站点 moneyStartDay 丢窗口
+        if (!Number(user.lastBillingDay)) {
+          try {
+            user.lastBillingDay = periodStart
+            await this.userRepository.update(user)
+          }
+          catch {}
+        }
         addSystemBehavior({
           module: 'super',
           msg: `批量扣费失败 用户:${user.account}(${user.id}) 错误:${err instanceof Error ? err.message : String(err)}`,
@@ -682,6 +704,8 @@ export default class SuperUserController {
             operator: operatorAccount,
             userId: user.id,
             account: user.account,
+            periodStart,
+            lastBillingDay: user.lastBillingDay,
             error: err instanceof Error ? err.message : String(err),
           },
         })
