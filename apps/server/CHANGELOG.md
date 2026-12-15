@@ -1,5 +1,18 @@
 # @sugarat/easypicker2-server
 
+## 2.10.1
+
+### Patch Changes
+
+- fix: 按用户记录 last_billing_day，批量扣费失败不再因站点计费起点推进而丢窗口
+- fix: 七牛 batch 超时放宽，overview 刷新失败时回退库表聚合
+- fix: Mongo 复用连接池并放宽查询超时，不可用时降级且不拖垮进程
+- fix: 本地 KV 损坏文件不再拖垮进程；日志归档默认先导出再删除
+- feat: 增加 Mongo 日志定时归档清理
+- perf: 优化批量扣费预取与管理用户列表缓存/库表轻量估算
+- refactor: 用 oss_del_time 对齐七牛查询并缓存管理概览
+- chore: 用 PM2 ecosystem 规范部署；server:deploy 打包 docs 以支持启动时 schema 对齐
+
 ## 2.10.0
 
 ### Minor Changes

@@ -1,5 +1,12 @@
 # @sugarat/easypicker2-client
 
+## 2.10.1
+
+### Patch Changes
+
+- fix: 修复移动端管理页面顶部通告被导航栏遮挡
+- fix: 任务快速字段分隔支持空格并更新示例
+
 ## 2.10.0
 
 ### Minor Changes
