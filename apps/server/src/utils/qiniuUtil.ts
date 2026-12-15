@@ -50,8 +50,17 @@ function createQiniuConfig() {
   return new qiniu.conf.Config({ zone: bucketZone })
 }
 
+/** urllib 默认 5s，batchStat 大分片容易 Response timeout；业务侧统一放宽 */
+const QINIU_HTTP_TIMEOUT_MS = 30_000
+
 function createBucketManager() {
-  return new qiniu.rs.BucketManager(mac, createQiniuConfig())
+  const bucketManager = new qiniu.rs.BucketManager(mac, createQiniuConfig()) as qiniu.rs.BucketManager & {
+    _httpClient?: { timeout?: number }
+  }
+  // BucketManager 内部 HttpClient 未透传 timeout，需补上（urllib 默认仅 5s）
+  if (bucketManager._httpClient)
+    bucketManager._httpClient.timeout = QINIU_HTTP_TIMEOUT_MS
+  return bucketManager
 }
 
 /** listPrefix / put 回调里 err 可能是 Error、字符串或可序列化对象 */

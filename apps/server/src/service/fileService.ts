@@ -83,6 +83,11 @@ export default class FileService {
 
   private static readonly OVERVIEW_REFRESH_CIRCUIT_MS = 60_000
 
+  /** 七牛 batch 超时后，短时间内 overview 后台刷新改用库表用量，避免狂打 rs-*.qbox.me */
+  private overviewPreferDbOssUntil = 0
+
+  private static readonly OVERVIEW_PREFER_DB_OSS_MS = 60_000
+
   private userOverviewCacheVersion = 0
 
   private userOverviewExpireCounter = new Map<number, number>()
@@ -451,6 +456,11 @@ export default class FileService {
       || /ECONNREFUSED|MongoServerSelectionError|MongoNetworkError/i.test(msg)
   }
 
+  private isQiniuUnavailableError(error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error || '')
+    return /Response timeout|ETIMEDOUT|ESOCKETTIMEDOUT|ECONNRESET|ECONNREFUSED|qiniu|qbox\.me|batch stat failed/i.test(msg)
+  }
+
   private async refreshUserOverviewCache(user: User, options?: Parameters<FileService['getUserOverview']>[1]) {
     const key = this.getUserOverviewCacheKey(user.id)
     if (this.refreshingUserOverviewKeys.has(key)) {
@@ -474,7 +484,8 @@ export default class FileService {
     const startedExpireCounter = this.userOverviewExpireCounter.get(user.id) || 0
     const startedVersion = this.userOverviewCacheVersion
     try {
-      const data = await this.getUserOverview(user, options)
+      const overviewOptions = await this.buildOverviewRefreshOptions(user, options)
+      const data = await this.getUserOverview(user, overviewOptions)
       const currentExpireCounter = this.userOverviewExpireCounter.get(user.id) || 0
       if (currentExpireCounter !== startedExpireCounter
         || this.userOverviewCacheVersion !== startedVersion) {
@@ -489,6 +500,11 @@ export default class FileService {
           error instanceof Error ? error.message : error,
         )
       }
+      else if (this.isQiniuUnavailableError(error)) {
+        this.openOverviewPreferDbOss(
+          error instanceof Error ? error.message : error,
+        )
+      }
       else {
         console.warn(
           '刷新用户资源概览缓存失败',
@@ -499,6 +515,59 @@ export default class FileService {
     finally {
       this.refreshingUserOverviewKeys.delete(key)
       this.releaseOverviewRefreshSlot()
+    }
+  }
+
+  /** 后台刷新：七牛不可用时用库表用量，避免列表触发的补全狂打 batch */
+  private async buildOverviewRefreshOptions(
+    user: User,
+    options?: Parameters<FileService['getUserOverview']>[1],
+  ) {
+    if (isLocalStorageMode() || options?.filesMap)
+      return options
+
+    const files = options?.files || await this.fileRepository.findMany({
+      userId: user.id,
+    })
+    const preferDb = Date.now() < this.overviewPreferDbOssUntil
+    if (preferDb) {
+      return {
+        ...options,
+        files,
+        filesMap: this.buildDbFilesMapForBilling(files),
+      }
+    }
+
+    try {
+      const filesMap = await this.loadOssFilesMapAndAlign(files)
+      return {
+        ...options,
+        files,
+        filesMap,
+      }
+    }
+    catch (error) {
+      if (!this.isQiniuUnavailableError(error))
+        throw error
+      this.openOverviewPreferDbOss(
+        error instanceof Error ? error.message : error,
+      )
+      return {
+        ...options,
+        files,
+        filesMap: this.buildDbFilesMapForBilling(files),
+      }
+    }
+  }
+
+  private openOverviewPreferDbOss(detail?: unknown) {
+    const already = Date.now() < this.overviewPreferDbOssUntil
+    this.overviewPreferDbOssUntil = Date.now() + FileService.OVERVIEW_PREFER_DB_OSS_MS
+    if (!already) {
+      console.warn(
+        `七牛 batch 不可用，${FileService.OVERVIEW_PREFER_DB_OSS_MS / 1000}s 内 overview 刷新改用库表用量`,
+        detail,
+      )
     }
   }
 
